@@ -1,53 +1,88 @@
 package com.mango.helpercam.socket
 
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.YuvImage
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.OutputStream
+import java.net.InetSocketAddress
 import java.net.Socket
 
-class VideoClient(private val serverIp: String, private val port: Int = 8888) {
+class VideoClient(private val host: String, private val port: Int) {
     private var socket: Socket? = null
     private var outputStream: OutputStream? = null
-    private val sendMutex = Mutex() // Aynı anda sadece 1 yazma işlemine izin verir
+    private val sendMutex = Mutex()
+    private val jpegBuffer = ByteArrayOutputStream(256 * 1024)
 
-    suspend fun connect() = withContext(Dispatchers.IO) {
+    suspend fun connect(): Boolean = withContext(Dispatchers.IO) {
+        Log.i("VideoClient", "========== CONNECT BAŞLADI ==========")
+        Log.i("VideoClient", "Host RAW   : '$host'")
+        Log.i("VideoClient", "Host len   : ${host.length}")
+        Log.i("VideoClient", "Host bytes : ${host.map { it.code }}")
+        Log.i("VideoClient", "Port       : $port")
+        Log.i("VideoClient", "=====================================")
+
         try {
-            socket = Socket(serverIp, port).apply {
-                sendBufferSize = 1024 * 1024
-                tcpNoDelay = true
-            }
-            outputStream = socket?.getOutputStream()
+            val sock = Socket()
+            sock.soTimeout = 4000
+            Log.i("VideoClient", "Socket oluşturuldu")
+            sock.connect(InetSocketAddress(host, port), 3000)
+            Log.i("VideoClient", "✅ CONNECT BAŞARILI")
+            sock.tcpNoDelay = true
+            socket = sock
+            outputStream = sock.getOutputStream()
+            Log.i("VideoClient", "OutputStream alındı")
+            true
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e("VideoClient", "❌ CONNECT FAIL", e)
+            Log.e("VideoClient", "Exception: ${e.javaClass.name}")
+            Log.e("VideoClient", "Message: ${e.message}")
+            try { socket?.close() } catch (_: Exception) {}
+            socket = null
+            outputStream = null
+            false
         }
     }
 
-    suspend fun sendFrame(data: ByteArray, width: Int, height: Int) = withContext(Dispatchers.IO) {
-        sendMutex.withLock { // Kilit mekanizması
-            try {
-                val out = outputStream ?: return@withLock
-                val size = data.size
+    fun isConnected(): Boolean = socket?.isConnected == true && outputStream != null
 
-                // 12 Baytlık Header: [Genişlik:4][Yükseklik:4][Veri Boyutu:4]
-                out.write(width shr 24); out.write(width shr 16); out.write(width shr 8); out.write(width)
-                out.write(height shr 24); out.write(height shr 16); out.write(height shr 8); out.write(height)
-                out.write(size shr 24); out.write(size shr 16); out.write(size shr 8); out.write(size)
+    suspend fun sendFrame(nv21: ByteArray, width: Int, height: Int): Boolean =
+        withContext(Dispatchers.IO) {
+            sendMutex.withLock {
+                try {
+                    val out = outputStream ?: return@withLock false
+                    jpegBuffer.reset()
+                    val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
+                    val ok = yuvImage.compressToJpeg(Rect(0, 0, width, height), 60, jpegBuffer)
+                    if (!ok) return@withLock false
+                    val jpegBytes = jpegBuffer.toByteArray()
+                    val size = jpegBytes.size
 
-                // Ham veri
-                out.write(data, 0, size)
-                out.flush()
-            } catch (e: Exception) {
-                e.printStackTrace()
+                    // SADECE 4 byte size header — JPEG zaten kendi boyutunu içeriyor
+                    out.write(size ushr 24)
+                    out.write(size ushr 16)
+                    out.write(size ushr 8)
+                    out.write(size)
+                    out.write(jpegBytes, 0, size)
+                    out.flush()
+                    true
+                } catch (e: Exception) {
+                    Log.e("VideoClient", "sendFrame error: ${e.message}", e)
+                    disconnect()
+                    false
+                }
             }
         }
-    }
 
     fun disconnect() {
-        try {
-            outputStream?.close()
-            socket?.close()
-        } catch (_: Exception) {}
+        try { outputStream?.close() } catch (_: Exception) {}
+        try { socket?.close() } catch (_: Exception) {}
+        outputStream = null
+        socket = null
     }
 }
