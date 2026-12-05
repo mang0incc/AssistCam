@@ -3,11 +3,11 @@
   <component name="deploymentTargetSelector">
     <selectionStates>
       <SelectionState runConfigName="app">
-        <option name="selectionMode" value="DIALOG" />
-        <DropdownSelection timestamp="2026-12-04T21:30:48.681584871Z">
+        <option name="selectionMode" value="DROPDOWN" />
+        <DropdownSelection timestamp="2026-12-05T13:26:26.674843104Z">
           <Target type="DEFAULT_BOOT">
             <handle>
-              <DeviceId pluginId="PhysicalDevice" identifier="serial=ugbyxg7tg69ppzvs" />
+              <DeviceId pluginId="Wireless" identifier="serviceName=adb-105055439Y102616-fQ2F7r (2)" />
             </handle>
           </Target>
         </DropdownSelection>
