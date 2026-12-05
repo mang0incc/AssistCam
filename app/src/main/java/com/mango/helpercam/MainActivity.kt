@@ -1,9 +1,12 @@
 package com.mango.helpercam
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -12,13 +15,29 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.mango.helpercam.socket.VideoClient
@@ -37,6 +56,7 @@ import kotlinx.coroutines.withContext
 import java.net.NetworkInterface
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 
 // ============================================================
 // DATA MODELLERİ
@@ -215,73 +235,31 @@ fun RootScreen() {
 
 @Composable
 private fun ServerScreen() {
+    val context = LocalContext.current
     val allIps = remember { getAllPrivateIps() }
     var selectedIp by remember { mutableStateOf(allIps.firstOrNull()?.ip ?: "127.0.0.1") }
     var showIpDropdown by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf<ServerStatus>(ServerStatus.Idle) }
-    var liveFrame by remember { mutableStateOf<LiveFrame?>(null) }
-    var frameSeq by remember { mutableStateOf(0L) }
-    val scope = rememberCoroutineScope()
-    var serverJob by remember { mutableStateOf<Job?>(null) }
-    val serverRef = remember { AtomicReference<VideoServer?>(null) }
+
+    val status by com.mango.helpercam.service.StreamService.statusFlow.collectAsState()
+    val liveFrame by com.mango.helpercam.service.StreamService.frameFlow.collectAsState()
+
+    val notifLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* izin sonucu — yoksa da çalışır */ }
+
+    LaunchedEffect(Unit) {
+        if (ContextCompat.checkSelfPermission(
+                context, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        com.mango.helpercam.service.StreamService.start(context)
+    }
 
     DisposableEffect(Unit) {
-        val server = VideoServer(
-            port = STREAM_PORT,
-            onListening = {
-                scope.launch {
-                    status = ServerStatus.Listening
-                    Log.i("ServerScreen", "Listening")
-                }
-            },
-            onClientConnected = { ip ->
-                scope.launch {
-                    status = ServerStatus.ClientConnected(ip)
-                    Log.i("ServerScreen", "Client connected: $ip")
-                }
-            },
-            onFrameReceived = { jpegBytes, _w, _h ->
-                try {
-                    val opts = BitmapFactory.Options().apply {
-                        inPreferredConfig = Bitmap.Config.RGB_565
-                    }
-                    val bmp = BitmapFactory.decodeByteArray(
-                        jpegBytes, 0, jpegBytes.size, opts
-                    )
-                    if (bmp != null) {
-                        scope.launch {
-                            frameSeq++
-                            liveFrame = LiveFrame(bmp, frameSeq)
-                            if (status !is ServerStatus.Streaming) {
-                                status = ServerStatus.Streaming
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.e("ServerScreen", "Frame decode error: ${e.message}", e)
-                }
-            },
-            onClientDisconnected = {
-                scope.launch {
-                    status = ServerStatus.Listening
-                    liveFrame = null
-                    Log.i("ServerScreen", "Client disconnected")
-                }
-            },
-            onError = { msg ->
-                scope.launch {
-                    status = ServerStatus.Error(msg)
-                    Log.e("ServerScreen", "Error: $msg")
-                }
-            }
-        )
-        serverRef.set(server)
-        serverJob = scope.launch(Dispatchers.IO) { server.start() }
-
         onDispose {
-            serverJob?.cancel()
-            server.stop()
-            serverRef.set(null)
+            com.mango.helpercam.service.StreamService.stop(context)
         }
     }
 
@@ -322,10 +300,8 @@ private fun ServerScreen() {
                         if (allIps.size > 1) {
                             Box {
                                 OutlinedButton(onClick = { showIpDropdown = true }) {
-                                    Text(
-                                        "Ağ: $selectedIp ▼",
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
+                                    Text("Ağ: $selectedIp ▼",
+                                        style = MaterialTheme.typography.bodyMedium)
                                 }
                                 DropdownMenu(
                                     expanded = showIpDropdown,
@@ -335,10 +311,8 @@ private fun ServerScreen() {
                                         DropdownMenuItem(
                                             text = {
                                                 Column {
-                                                    Text(
-                                                        ipInfo.ip,
-                                                        style = MaterialTheme.typography.bodyMedium
-                                                    )
+                                                    Text(ipInfo.ip,
+                                                        style = MaterialTheme.typography.bodyMedium)
                                                     Text(
                                                         "${ipInfo.ifaceName}" +
                                                                 if (ipInfo.isHotspot) " 🔥 hotspot" else "",
@@ -357,54 +331,34 @@ private fun ServerScreen() {
                             }
                             Spacer(Modifier.height(12.dp))
                         } else if (allIps.size == 1) {
-                            Text(
-                                "Ağ: ${allIps[0].ip} (${allIps[0].ifaceName})",
-                                style = MaterialTheme.typography.bodySmall
-                            )
+                            Text("Ağ: ${allIps[0].ip} (${allIps[0].ifaceName})",
+                                style = MaterialTheme.typography.bodySmall)
                             Spacer(Modifier.height(8.dp))
                         }
 
-                        Text(
-                            "Yardımcı Telefonla Okutun",
-                            style = MaterialTheme.typography.titleMedium
-                        )
+                        Text("Yardımcı Telefonla Okutun",
+                            style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(12.dp))
-                        Card(
-                            modifier = Modifier.size(240.dp),
-                            elevation = CardDefaults.cardElevation(8.dp)
-                        ) {
+                        Card(modifier = Modifier.size(240.dp),
+                            elevation = CardDefaults.cardElevation(8.dp)) {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Image(
-                                    qrBitmap.asImageBitmap(),
-                                    "QR",
-                                    modifier = Modifier.size(220.dp)
-                                )
+                                Image(qrBitmap.asImageBitmap(), "QR",
+                                    modifier = Modifier.size(220.dp))
                             }
                         }
                         Spacer(Modifier.height(12.dp))
                         Text(qrContent, style = MaterialTheme.typography.bodyLarge)
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            "ℹ️ Ekranı kapatsanız bile yayın devam eder.\nBildirim çubuğundan durdurabilirsiniz.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
                     }
                 }
                 is ServerStatus.Streaming, is ServerStatus.ClientConnected -> {
-                    val frame = liveFrame
-                    if (frame != null) {
-                        Image(
-                            frame.bitmap.asImageBitmap(),
-                            "Canlı",
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Box(
-                            Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CircularProgressIndicator()
-                                Spacer(Modifier.height(16.dp))
-                                Text("Görüntü bekleniyor...")
-                            }
-                        }
-                    }
+                    VideoCanvas(liveFrame = liveFrame)
                 }
                 is ServerStatus.Error -> {
                     Column(
@@ -412,11 +366,9 @@ private fun ServerScreen() {
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-                        Text(
-                            "Sunucu Başlatılamadı",
+                        Text("Sunucu Başlatılamadı",
                             style = MaterialTheme.typography.headlineSmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
+                            color = MaterialTheme.colorScheme.error)
                         Spacer(Modifier.height(8.dp))
                         Text((status as ServerStatus.Error).message)
                     }
@@ -432,6 +384,20 @@ private fun ServerScreen() {
 
 @Composable
 private fun ClientScreen() {
+    val context = LocalContext.current
+    val activity = context as? android.app.Activity
+
+    DisposableEffect(Unit) {
+        activity?.window?.addFlags(
+            android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        )
+        onDispose {
+            activity?.window?.clearFlags(
+                android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+            )
+        }
+    }
+
     var targetHost by remember { mutableStateOf<String?>(null) }
     var targetPort by remember { mutableStateOf(STREAM_PORT) }
     var status by remember { mutableStateOf<ClientStatus>(ClientStatus.Idle) }
@@ -555,9 +521,318 @@ private fun ClientScreen() {
                 modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()
             ) {
                 Text(
-                    "Gönderiliyor → $targetHost:$targetPort",
+                    "Gönderiliyor → $targetHost:$targetPort (ekran açık kalmalı)",
                     modifier = Modifier.padding(12.dp)
                 )
+            }
+        }
+    }
+}
+
+// ============================================================
+// FOTOĞRAF YÜKLEYİCİ
+// ============================================================
+
+fun loadBitmapFromUri(context: Context, uri: Uri): Bitmap? {
+    return try {
+        val source = ImageDecoder.createSource(context.contentResolver, uri)
+        ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+    } catch (e: Exception) {
+        Log.e("PhotoPicker", "Failed to load: ${e.message}", e)
+        try {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream)
+            }
+        } catch (e2: Exception) {
+            null
+        }
+    }
+}
+
+// ============================================================
+// VIDEO CANVAS — ZOOM + PAN + FOTOĞRAF OVERLAY
+// ============================================================
+
+@Composable
+private fun VideoCanvas(liveFrame: LiveFrame?) {
+    val context = LocalContext.current
+    val activity = context as? android.app.Activity
+    val density = LocalDensity.current
+
+    var scale by remember { mutableStateOf(1f) }
+    var offsetX by remember { mutableStateOf(0f) }
+    var offsetY by remember { mutableStateOf(0f) }
+    var screenSize by remember { mutableStateOf(IntSize.Zero) }
+
+    var overlayBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var photoX by remember { mutableStateOf(0f) }
+    var photoY by remember { mutableStateOf(0f) }
+    var photoWidth by remember { mutableStateOf(0f) }
+    var photoHeight by remember { mutableStateOf(0f) }
+    var photoAspectRatio by remember { mutableStateOf(1f) }
+    var photoOpacity by remember { mutableStateOf(0.5f) }
+    var photoMoveMode by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        activity?.window?.addFlags(
+            android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        )
+        onDispose {
+            activity?.window?.clearFlags(
+                android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+            )
+        }
+    }
+
+    BackHandler(enabled = photoMoveMode) {
+        photoMoveMode = false
+    }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null && screenSize.width > 0) {
+            val bmp = loadBitmapFromUri(context, uri)
+            if (bmp != null) {
+                val aspect = bmp.width.toFloat() / bmp.height.toFloat()
+                photoAspectRatio = aspect
+                val w = screenSize.width * 0.6f
+                val h = w / aspect
+                photoWidth = w
+                photoHeight = h
+                photoX = (screenSize.width - w) / 2f
+                photoY = (screenSize.height - h) / 2f
+                overlayBitmap = bmp
+                photoMoveMode = false
+                scale = 1f
+                offsetX = 0f
+                offsetY = 0f
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onSizeChanged { screenSize = it }
+                .pointerInput(photoMoveMode) {
+                    if (photoMoveMode) return@pointerInput
+                    detectTransformGestures { centroid, pan, zoom, _ ->
+                        val newScale = (scale * zoom).coerceIn(0.5f, 15f)
+                        val zoomRatio = newScale / scale
+                        offsetX = centroid.x - (centroid.x - offsetX) * zoomRatio + pan.x
+                        offsetY = centroid.y - (centroid.y - offsetY) * zoomRatio + pan.y
+                        scale = newScale
+                        if (screenSize.width > 0) {
+                            val maxOffX = screenSize.width * 0.8f
+                            val maxOffY = screenSize.height * 0.8f
+                            offsetX = offsetX.coerceIn(-maxOffX * scale, maxOffX)
+                            offsetY = offsetY.coerceIn(-maxOffY * scale, maxOffY)
+                        }
+                    }
+                }
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offsetX
+                    translationY = offsetY
+                    transformOrigin = TransformOrigin(0f, 0f)
+                }
+        ) {
+            liveFrame?.let { frame ->
+                Image(
+                    bitmap = frame.bitmap.asImageBitmap(),
+                    contentDescription = "Live",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Fit
+                )
+            }
+
+            overlayBitmap?.let { bmp ->
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(photoX.roundToInt(), photoY.roundToInt()) }
+                        .size(
+                            with(density) { photoWidth.toDp() },
+                            with(density) { photoHeight.toDp() }
+                        )
+                ) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Overlay",
+                        alpha = photoOpacity,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(
+                                if (photoMoveMode) {
+                                    Modifier
+                                        .border(2.dp, Color.Yellow)
+                                        .pointerInput(Unit) {
+                                            detectDragGestures { change, dragAmount ->
+                                                change.consume()
+                                                photoX += dragAmount.x / scale
+                                                photoY += dragAmount.y / scale
+                                            }
+                                        }
+                                } else {
+                                    Modifier.pointerInput(Unit) {
+                                        detectTapGestures(
+                                            onDoubleTap = { photoMoveMode = true }
+                                        )
+                                    }
+                                }
+                            )
+                    )
+
+                    // Resize handle — sadece anchor modunda
+                    if (photoMoveMode) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .offset(x = 12.dp, y = 12.dp)
+                                .graphicsLayer {
+                                    scaleX = 1f / scale
+                                    scaleY = 1f / scale
+                                    transformOrigin = TransformOrigin(1f, 1f)
+                                }
+                                .size(48.dp)
+                                .background(Color.Yellow, CircleShape)
+                                .border(2.dp, Color.Black, CircleShape)
+                                .pointerInput(Unit) {
+                                    detectDragGestures { change, dragAmount ->
+                                        change.consume()
+                                        val dx = dragAmount.x / scale
+                                        val dy = dragAmount.y / scale
+                                        val delta =
+                                            if (kotlin.math.abs(dx) > kotlin.math.abs(dy))
+                                                dx else dy
+                                        val newWidth = (photoWidth + delta)
+                                            .coerceIn(120f, screenSize.width * 2f)
+                                        photoWidth = newWidth
+                                        photoHeight = newWidth / photoAspectRatio
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "◢",
+                                color = Color.Black,
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sağ üst köşe — Sıfırla + Fotoğraf Ekle
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .background(Color.Black.copy(alpha = 0.6f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                IconButton(onClick = {
+                    scale = 1f
+                    offsetX = 0f
+                    offsetY = 0f
+                }) {
+                    Text("↺", color = Color.White,
+                        style = MaterialTheme.typography.titleLarge)
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .background(Color.Black.copy(alpha = 0.6f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                IconButton(onClick = { photoPicker.launch("image/*") }) {
+                    Text("＋", color = Color.White,
+                        style = MaterialTheme.typography.titleLarge)
+                }
+            }
+        }
+
+        // Alt panel — fotoğraf varsa
+        if (overlayBitmap != null) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(),
+                color = Color.Black.copy(alpha = 0.75f)
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Opaklık: ${(photoOpacity * 100).roundToInt()}%",
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Slider(
+                            value = photoOpacity,
+                            onValueChange = { photoOpacity = it },
+                            valueRange = 0f..1f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { photoMoveMode = !photoMoveMode },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (photoMoveMode) Color.Yellow else Color.DarkGray
+                            )
+                        ) {
+                            Text(
+                                text = if (photoMoveMode) "Taşımayı Bitir" else "Fotoğrafı Taşı",
+                                color = if (photoMoveMode) Color.Black else Color.White
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                overlayBitmap = null
+                                photoMoveMode = false
+                            },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFB00020)
+                            )
+                        ) {
+                            Text("Kaldır", color = Color.White)
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = if (photoMoveMode)
+                            "📌 Sarı nokta = boyutlandır  •  Sarı çerçeve içinde sürükle = taşı"
+                        else
+                            "💡 Fotoğrafa çift dokun → taşıma + boyutlandırma modu",
+                        color = if (photoMoveMode) Color.Yellow else Color.White.copy(alpha = 0.7f),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
         }
     }
