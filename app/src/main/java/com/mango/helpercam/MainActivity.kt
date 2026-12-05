@@ -31,13 +31,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.NetworkInterface
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicReference
 
+// ============================================================
+// DATA MODELLERİ
+// ============================================================
+
 data class LiveFrame(val bitmap: Bitmap, val seq: Long)
+
+data class NetworkIp(val ifaceName: String, val ip: String, val isHotspot: Boolean)
 
 sealed class ServerStatus {
     object Idle : ServerStatus()
@@ -49,13 +56,17 @@ sealed class ServerStatus {
 
 sealed class ClientStatus {
     object Idle : ClientStatus()
-    object Connecting : ClientStatus()
+    data class Connecting(val attempt: Int) : ClientStatus()
     object Connected : ClientStatus()
     object Streaming : ClientStatus()
     data class Error(val message: String) : ClientStatus()
 }
 
 const val STREAM_PORT = 8810
+
+// ============================================================
+// ACTIVITY
+// ============================================================
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -73,36 +84,46 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-fun getDeviceIpAddress(): String {
-    try {
-        val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
-        val wifiIps = mutableListOf<String>()
-        for (intf in interfaces) {
-            if (!intf.isUp || intf.isLoopback) continue
-            if (!intf.name.startsWith("wlan")) continue
-            for (addr in Collections.list(intf.inetAddresses)) {
-                val s = addr.hostAddress ?: continue
-                if (!addr.isLoopbackAddress && !s.contains(':')) wifiIps.add(s)
-            }
-        }
-        wifiIps.firstOrNull { it.startsWith("192.168.") }?.let { return it }
-        wifiIps.firstOrNull { it.startsWith("10.") }?.let { return it }
-        wifiIps.firstOrNull { it.startsWith("172.") &&
-                (it.split(".").getOrNull(1)?.toIntOrNull() ?: 0) in 16..31 }?.let { return it }
-        wifiIps.firstOrNull()?.let { return it }
+// ============================================================
+// IP FONKSİYONLARI
+// ============================================================
 
-        for (intf in interfaces) {
+fun isPrivateIp(ip: String): Boolean {
+    return ip.startsWith("192.168.") ||
+            ip.startsWith("10.") ||
+            (ip.startsWith("172.") &&
+                    (ip.split(".").getOrNull(1)?.toIntOrNull() ?: 0) in 16..31)
+}
+
+fun getAllPrivateIps(): List<NetworkIp> {
+    val result = mutableListOf<NetworkIp>()
+    try {
+        for (intf in Collections.list(NetworkInterface.getNetworkInterfaces())) {
             if (!intf.isUp || intf.isLoopback) continue
+            val name = intf.name ?: continue
+            val isHotspot = name.startsWith("ap") ||
+                    name.startsWith("swlan") ||
+                    name.startsWith("wlan1") ||
+                    name.startsWith("softap") ||
+                    name.contains("-ap") ||
+                    name.contains("hotspot")
             for (addr in Collections.list(intf.inetAddresses)) {
                 val s = addr.hostAddress ?: continue
-                if (!addr.isLoopbackAddress && !s.contains(':')) return s
+                if (addr.isLoopbackAddress || s.contains(':')) continue
+                if (isPrivateIp(s)) {
+                    result.add(NetworkIp(name, s, isHotspot))
+                }
             }
         }
     } catch (e: Exception) {
         e.printStackTrace()
     }
-    return "127.0.0.1"
+    return result.sortedByDescending { it.isHotspot }
 }
+
+// ============================================================
+// İZİN EKRANI
+// ============================================================
 
 @Composable
 fun PermissionWrapperScreen() {
@@ -113,12 +134,14 @@ fun PermissionWrapperScreen() {
                     PackageManager.PERMISSION_GRANTED
         )
     }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-        hasCameraPermission = it
-    }
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { hasCameraPermission = it }
+
     LaunchedEffect(Unit) {
         if (!hasCameraPermission) launcher.launch(Manifest.permission.CAMERA)
     }
+
     if (hasCameraPermission) {
         RootScreen()
     } else {
@@ -134,11 +157,14 @@ fun PermissionWrapperScreen() {
     }
 }
 
+// ============================================================
+// ANA EKRAN
+// ============================================================
+
 @Composable
 fun RootScreen() {
     var selectedMode by remember { mutableStateOf<String?>(null) }
     var dualRole by remember { mutableStateOf<String?>(null) }
-    val myIp = remember { getDeviceIpAddress() }
 
     BackHandler(enabled = selectedMode != null) {
         if (dualRole != null) dualRole = null else selectedMode = null
@@ -177,14 +203,21 @@ fun RootScreen() {
             selectedMode == "single" -> {
                 CameraStreamPreview(modifier = Modifier.fillMaxSize()) { _, _, _ -> }
             }
-            dualRole == "server" -> ServerScreen(myIp = myIp)
+            dualRole == "server" -> ServerScreen()
             dualRole == "client" -> ClientScreen()
         }
     }
 }
 
+// ============================================================
+// SUNUCU (ANA TELEFON)
+// ============================================================
+
 @Composable
-private fun ServerScreen(myIp: String) {
+private fun ServerScreen() {
+    val allIps = remember { getAllPrivateIps() }
+    var selectedIp by remember { mutableStateOf(allIps.firstOrNull()?.ip ?: "127.0.0.1") }
+    var showIpDropdown by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<ServerStatus>(ServerStatus.Idle) }
     var liveFrame by remember { mutableStateOf<LiveFrame?>(null) }
     var frameSeq by remember { mutableStateOf(0L) }
@@ -212,7 +245,9 @@ private fun ServerScreen(myIp: String) {
                     val opts = BitmapFactory.Options().apply {
                         inPreferredConfig = Bitmap.Config.RGB_565
                     }
-                    val bmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
+                    val bmp = BitmapFactory.decodeByteArray(
+                        jpegBytes, 0, jpegBytes.size, opts
+                    )
                     if (bmp != null) {
                         scope.launch {
                             frameSeq++
@@ -262,7 +297,7 @@ private fun ServerScreen(myIp: String) {
             Text(
                 text = when (val s = status) {
                     is ServerStatus.Idle -> "Başlatılıyor..."
-                    is ServerStatus.Listening -> "Dinleniyor: $myIp:$STREAM_PORT"
+                    is ServerStatus.Listening -> "Dinleniyor: $selectedIp:$STREAM_PORT"
                     is ServerStatus.ClientConnected -> "Bağlandı: ${s.ip}"
                     is ServerStatus.Streaming -> "Yayın Aktif"
                     is ServerStatus.Error -> "HATA: ${s.message}"
@@ -275,26 +310,78 @@ private fun ServerScreen(myIp: String) {
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (status) {
                 is ServerStatus.Listening, is ServerStatus.Idle -> {
-                    val qrContent = "$myIp:$STREAM_PORT"
+                    val qrContent = "$selectedIp:$STREAM_PORT"
                     val qrBitmap = remember(qrContent) {
                         QrGenerator.createQrBitmap(qrContent, 512)
                     }
                     Column(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().padding(16.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-                        Text("Yardımcı Telefonla Okutun",
-                            style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.height(16.dp))
-                        Card(modifier = Modifier.size(240.dp),
-                            elevation = CardDefaults.cardElevation(8.dp)) {
+                        if (allIps.size > 1) {
+                            Box {
+                                OutlinedButton(onClick = { showIpDropdown = true }) {
+                                    Text(
+                                        "Ağ: $selectedIp ▼",
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showIpDropdown,
+                                    onDismissRequest = { showIpDropdown = false }
+                                ) {
+                                    allIps.forEach { ipInfo ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column {
+                                                    Text(
+                                                        ipInfo.ip,
+                                                        style = MaterialTheme.typography.bodyMedium
+                                                    )
+                                                    Text(
+                                                        "${ipInfo.ifaceName}" +
+                                                                if (ipInfo.isHotspot) " 🔥 hotspot" else "",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            },
+                                            onClick = {
+                                                selectedIp = ipInfo.ip
+                                                showIpDropdown = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(12.dp))
+                        } else if (allIps.size == 1) {
+                            Text(
+                                "Ağ: ${allIps[0].ip} (${allIps[0].ifaceName})",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
+
+                        Text(
+                            "Yardımcı Telefonla Okutun",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Card(
+                            modifier = Modifier.size(240.dp),
+                            elevation = CardDefaults.cardElevation(8.dp)
+                        ) {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Image(qrBitmap.asImageBitmap(), "QR",
-                                    modifier = Modifier.size(220.dp))
+                                Image(
+                                    qrBitmap.asImageBitmap(),
+                                    "QR",
+                                    modifier = Modifier.size(220.dp)
+                                )
                             }
                         }
-                        Spacer(Modifier.height(16.dp))
+                        Spacer(Modifier.height(12.dp))
                         Text(qrContent, style = MaterialTheme.typography.bodyLarge)
                     }
                 }
@@ -307,7 +394,10 @@ private fun ServerScreen(myIp: String) {
                             modifier = Modifier.fillMaxSize()
                         )
                     } else {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Box(
+                            Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 CircularProgressIndicator()
                                 Spacer(Modifier.height(16.dp))
@@ -322,9 +412,11 @@ private fun ServerScreen(myIp: String) {
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-                        Text("Sunucu Başlatılamadı",
+                        Text(
+                            "Sunucu Başlatılamadı",
                             style = MaterialTheme.typography.headlineSmall,
-                            color = MaterialTheme.colorScheme.error)
+                            color = MaterialTheme.colorScheme.error
+                        )
                         Spacer(Modifier.height(8.dp))
                         Text((status as ServerStatus.Error).message)
                     }
@@ -333,6 +425,10 @@ private fun ServerScreen(myIp: String) {
         }
     }
 }
+
+// ============================================================
+// CLIENT (YARDIMCI TELEFON)
+// ============================================================
 
 @Composable
 private fun ClientScreen() {
@@ -352,27 +448,38 @@ private fun ClientScreen() {
     if (targetHost == null) {
         Box(modifier = Modifier.fillMaxSize()) {
             QrScannerView(modifier = Modifier.fillMaxSize()) { scanned ->
-                android.util.Log.i("ClientScreen", "QR RAW = '$scanned', parts = ${scanned.split(":")}")
+                Log.i("ClientScreen", "QR RAW = '$scanned'")
                 val parts = scanned.split(":")
                 if (parts.size != 2) {
-                    status = ClientStatus.Error("Geçersiz QR: $scanned")
+                    status = ClientStatus.Error("Geçersiz QR: '$scanned'")
                     return@QrScannerView
                 }
                 val host = parts[0].trim()
                 val port = parts[1].trim().toIntOrNull() ?: STREAM_PORT
                 if (status is ClientStatus.Connecting) return@QrScannerView
-                status = ClientStatus.Connecting
+                status = ClientStatus.Connecting(0)
+
                 scope.launch(Dispatchers.IO) {
-                    val client = VideoClient(host, port)
-                    val ok = client.connect()
+                    var successClient: VideoClient? = null
+                    for (attempt in 1..30) {
+                        withContext(Dispatchers.Main) {
+                            status = ClientStatus.Connecting(attempt)
+                        }
+                        val c = VideoClient(host, port)
+                        if (c.connect()) {
+                            successClient = c
+                            break
+                        }
+                        delay(1000)
+                    }
                     withContext(Dispatchers.Main) {
-                        if (ok) {
+                        if (successClient != null) {
                             targetHost = host
                             targetPort = port
-                            videoClient = client
+                            videoClient = successClient
                             status = ClientStatus.Connected
                         } else {
-                            status = ClientStatus.Error("Bağlantı başarısız: $host:$port")
+                            status = ClientStatus.Error("Bağlantı kurulamadı: $host:$port")
                         }
                     }
                 }
@@ -382,34 +489,38 @@ private fun ClientScreen() {
                 color = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier.align(Alignment.TopCenter).padding(top = 64.dp)
             )
-            if (status is ClientStatus.Error) {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                ) {
-                    Text(
-                        (status as ClientStatus.Error).message,
-                        modifier = Modifier.padding(16.dp),
-                        color = MaterialTheme.colorScheme.onErrorContainer
-                    )
-                }
-            } else if (status is ClientStatus.Connecting) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
+            when (val s = status) {
+                is ClientStatus.Error -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.dp
+                        Text(
+                            s.message,
+                            modifier = Modifier.padding(16.dp),
+                            color = MaterialTheme.colorScheme.onErrorContainer
                         )
-                        Spacer(Modifier.width(12.dp))
-                        Text("Bağlanıyor...")
                     }
                 }
+                is ClientStatus.Connecting -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text("Bağlanıyor... (deneme ${s.attempt}/30)")
+                        }
+                    }
+                }
+                else -> {}
             }
         }
     } else {
